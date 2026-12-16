@@ -1,0 +1,71 @@
+name: MarketStore public browser QA
+on:
+  push:
+    branches: [main]
+    paths:
+      - marketstore/**
+      - .github/workflows/marketstore-qa.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install browser test dependencies
+        run: |
+          npm install --no-save playwright
+          npx playwright install chromium
+      - name: Public storefront verification
+        shell: bash
+        run: |
+          cat > qa.cjs <<'EOF'
+          const { chromium } = require('playwright');
+          const url = 'https://riyt98.github.io/marketstore/';
+          (async () => {
+            const browser = await chromium.launch({headless:true});
+            const page = await browser.newPage({viewport:{width:1440,height:1000}});
+            const errors=[];page.on('pageerror', e=>errors.push(String(e)));
+            let response;
+            for(let attempt=0;attempt<5;attempt++){
+              try { response=await page.goto(url,{waitUntil:'domcontentloaded',timeout:30000}); if(response?.ok() && await page.locator('.product').count()) break; } catch(e) { console.log('Navigation',String(e)); }
+              await page.waitForTimeout(5000);
+            }
+            console.log('PUBLIC_HTTP',response?.status(),page.url(),await page.title());
+            if(!response?.ok()||!(await page.locator('.product').count())) throw Error('Store not publicly accessible');
+            await page.waitForTimeout(1800);
+            const photos=await page.evaluate(async()=>{
+              const list=[...new Set(db.products.flatMap(p=>p.images))];
+              return Promise.all(list.map(src=>new Promise(resolve=>{
+                const im=new Image();let done=false;const finish=ok=>{if(!done){done=true;resolve({src,ok,width:im.naturalWidth,height:im.naturalHeight})}};
+                im.onload=()=>finish(true);im.onerror=()=>finish(false);im.src=src;setTimeout(()=>finish(false),12000);
+              })));
+            });
+            console.log('PRODUCT_PHOTOS',JSON.stringify(photos));
+            const desktop=await page.screenshot({type:'jpeg',quality:65});
+            console.log('QA_DESKTOP_BASE64='+desktop.toString('base64'));
+            await page.locator('#search').fill('кружка');await page.locator('#search').press('Enter');
+            await page.locator('.product a.title').first().click();
+            await page.locator('[data-action^="add:"]').click();
+            await page.locator('.actions a[href="#cart"]').click();
+            await page.locator('[name=code]').fill('HOME10');
+            await page.locator('#promoform button').click();
+            await page.locator('a[href="#checkout"]').click();
+            await page.locator('input[value=courier]').check();
+            await page.locator('[data-action=placeorder]').click();
+            await page.locator('.ordercard').waitFor();
+            await page.reload();await page.locator('.ordercard').waitFor();
+            console.log('PURCHASE_AND_REAL_STORAGE_OK');
+            await page.goto(url+'#admin/products');await page.locator('.admin').waitFor();
+            console.log('ADMIN_OK',await page.locator('tbody tr').count());
+            console.log('QA_ADMIN_BASE64='+(await page.screenshot({type:'jpeg',quality:60})).toString('base64'));
+            await page.set_viewport_size({width:390,height:844});await page.goto(url+'#catalog');await page.locator('.product').first().waitFor();await page.waitForTimeout(800);
+            console.log('MOBILE_NO_OVERFLOW',await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+            console.log('QA_MOBILE_BASE64='+(await page.screenshot({type:'jpeg',quality:65})).toString('base64'));
+            console.log('JS_ERRORS',JSON.stringify(errors));
+            if(errors.length)throw Error('JavaScript errors');
+            await browser.close();
+          })().catch(e=>{console.error(e);process.exit(1)});
+          EOF
+          node qa.cjs
